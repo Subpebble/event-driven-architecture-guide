@@ -8,7 +8,8 @@ Consumer : Lambda-style handler for SQS messages. Idempotent by construction
            tolerant of poison messages (SQS redrive policy -> DLQ).
 
 Run the local demo (no AWS credentials needed):
-    python order_processor.py
+    python order_processor.py            # duplicate + poison demo
+    python order_processor.py --simulate # 10k-order design comparison
 """
 
 from __future__ import annotations
@@ -16,6 +17,8 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import random
+import sys
 import time
 from dataclasses import dataclass, field
 
@@ -76,6 +79,10 @@ class InMemoryIdempotencyStore:
         self._claimed.add(event_id)
         return True
 
+    def release(self, event_id: str) -> None:
+        """Undo a claim after a transient failure so a retry can succeed."""
+        self._claimed.discard(event_id)
+
 
 class DynamoIdempotencyStore:
     """Production store: the conditional write IS the idempotency check.
@@ -106,6 +113,15 @@ class DynamoIdempotencyStore:
         except self._conflict:
             return False
 
+    def release(self, event_id: str) -> None:
+        """Delete the claim after a transient failure (retry may re-claim).
+
+        Only safe because the side effect did not complete. If the effect
+        may have completed before the failure, do not release blindly --
+        make the downstream call itself idempotent instead.
+        """
+        self._table.delete_item(Key={"event_id": event_id})
+
 
 # ------------------------------------------------------------------ consumers
 
@@ -132,12 +148,22 @@ def fulfill_order(order: dict) -> None:
           f"for {order['customer_id']} (${order['total_cents'] / 100:.2f})")
 
 
-def handle_once(detail: dict, store) -> str:
-    """Process one event exactly once, effect-wise. Returns 'processed' | 'duplicate'."""
+def handle_once(detail: dict, store, effect=fulfill_order) -> str:
+    """Process one event exactly once, effect-wise.
+
+    Returns 'processed' | 'duplicate'. Claim first (blocks concurrent
+    duplicates), but RELEASE the claim if the effect raises: otherwise a
+    transient failure turns at-least-once delivery into zero-times
+    processing, because every retry is mistaken for a duplicate.
+    """
     event_id = detail["event_id"]
     if not store.claim(event_id):
         return "duplicate"  # at-least-once delivery struck: skip silently
-    fulfill_order(detail["order"])
+    try:
+        effect(detail["order"])
+    except Exception:
+        store.release(event_id)
+        raise
     return "processed"
 
 
@@ -150,14 +176,68 @@ def extract_detail(record: dict) -> dict:
 def lambda_handler(event: dict, context, _store=None) -> dict:
     """AWS Lambda entrypoint (SQS event source mapping).
 
-    Partial batch failures are omitted for clarity -- in production, return
-    batchItemFailures so only failed messages are retried, not the whole batch.
+    Returns batchItemFailures (ReportBatchItemFailures) so SQS retries
+    only the failed messages, not the whole batch -- already-processed
+    records are not redelivered just because a neighbour failed.
     """
     store = _store or DynamoIdempotencyStore()
+    failures = []
     for record in event.get("Records", []):
-        handle_once(extract_detail(record), store)
-    return {"statusCode": 200}
+        try:
+            handle_once(extract_detail(record), store)
+        except Exception:
+            failures.append({"itemIdentifier": record["messageId"]})
+    return {"batchItemFailures": failures}
 
+
+
+# ---------------------------------------------------------------- simulation
+
+def simulate(n_orders: int = 10_000, dup_rate: float = 0.05,
+             fail_rate: float = 0.02, seed: int = 42) -> dict:
+    """Compare three consumer designs under at-least-once delivery.
+
+    Every order is delivered once, plus a duplicate with probability
+    dup_rate. Each processing attempt fails transiently with probability
+    fail_rate; SQS then redelivers (up to MAX_RECEIVES). We count orders
+    whose side effect ran 0 times (lost) or 2+ times (double-charged).
+
+    Designs: naive (no idempotency), claim-first (claim, never release --
+    the classic bug), claim+release (this file's handle_once).
+    """
+    results = {}
+    for design in ("naive", "claim-first", "claim+release"):
+        rng = random.Random(seed)
+        store = InMemoryIdempotencyStore()
+        effects: dict[str, int] = {}
+        for i in range(n_orders):
+            event_id = f"evt-{i}"
+            deliveries = 2 if rng.random() < dup_rate else 1
+            for _ in range(deliveries):
+                for _attempt in range(MAX_RECEIVES):
+                    if design != "naive" and not store.claim(event_id):
+                        break  # duplicate: skip, no retry needed
+                    if rng.random() < fail_rate:
+                        if design == "claim+release":
+                            store.release(event_id)
+                        continue  # SQS redelivers after visibility timeout
+                    effects[event_id] = effects.get(event_id, 0) + 1
+                    break
+                # exhausted retries -> DLQ (counted as lost below)
+        lost = sum(1 for i in range(n_orders) if effects.get(f"evt-{i}", 0) == 0)
+        doubled = sum(1 for v in effects.values() if v >= 2)
+        results[design] = {"lost": lost, "doubled": doubled}
+    return results
+
+
+def print_simulation() -> None:
+    print("== Simulation: 10,000 orders, 5% duplicate delivery, "
+          "2% transient failure per attempt ==")
+    for design, r in simulate().items():
+        print(f"  {design:<14} lost={r['lost']:>5}  double-processed={r['doubled']:>5}")
+    print("Naive double-processes every duplicate; claim-first loses every "
+          "order whose first attempt fails; claim+release loses and "
+          "doubles (almost) none -- retries eventually succeed.")
 
 # ----------------------------------------------------------------- local demo
 
@@ -191,4 +271,7 @@ def demo() -> None:
 
 
 if __name__ == "__main__":
-    demo()
+    if "--simulate" in sys.argv:
+        print_simulation()
+    else:
+        demo()
